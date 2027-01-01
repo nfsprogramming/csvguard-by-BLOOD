@@ -1,0 +1,60 @@
+namespace csvguard
+
+struct Column { name: str, kind: str, missing: u64, distinct: u64, outliers: u64 }
+
+fn describe(f: Frame, i: u64) -> Column {
+    let missing: u64 = 0
+    let numbers: u64 = 0
+    for row in f.rows {
+        if row[i].is_empty() { missing += 1 } else if number(row[i]) is .Some(_) { numbers += 1 }
+    }
+    let present = f.rows.len() - missing
+    let kind = if present == 0 { "empty" } else if numbers == present { "number" } else if numbers == 0 { "text" } else { "mixed" }
+    let count: u64 = 0
+    for value in distinct(f, i) { if !value.is_empty() { count += 1 } }
+    let odd = if kind == "number" { outliers(sorted_numbers(f, i)) } else { 0 }
+    Column { name: f.names[i].clone(), kind: "$kind", missing, distinct: count, outliers: odd }
+}
+
+fn json_text(text: str) -> str {
+    std.json.encode<str>(text)
+}
+
+pub fn to_json(f: Frame) -> str {
+    let out = "{\"rows\":${f.rows.len()},\"columns\":["
+    for i in 0..f.names.len() {
+        let c = describe(f, i)
+        if i > 0 { out.push(",") }
+        out.push("{\"name\":${json_text(c.name)},\"type\":\"${c.kind}\",\"missing\":${c.missing},\"distinct\":${c.distinct},\"outliers\":${c.outliers}}")
+    }
+    out.push("]}\n")
+    out
+}
+
+fn html_text(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+/// A self-contained report page. It contains column names and summaries, not rows.
+pub fn to_html(f: Frame) -> str {
+    let out = "<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\"><title>csvguard report</title>"
+    out.push("<style>body{font-family:system-ui;margin:32px;background:#1b0b33;color:#fff}table{border-collapse:collapse}td,th{padding:8px 16px;border-bottom:1px solid #ffffff33;text-align:left}th{color:#ffd23f}pre{white-space:pre-wrap}</style>")
+    out.push("<h1>csvguard report</h1><p>${f.rows.len()} rows, ${f.names.len()} columns</p>")
+    out.push("<table><tr><th>Column</th><th>Type</th><th>Missing</th><th>Distinct</th><th>Outliers</th></tr>")
+    for i in 0..f.names.len() {
+        let c = describe(f, i)
+        out.push("<tr><td>${html_text(c.name)}</td><td>${c.kind}</td><td>${c.missing}</td><td>${c.distinct}</td><td>${c.outliers}</td></tr>")
+    }
+    out.push("</table><h2>Correlation</h2><pre>${html_text(corr(f))}</pre>\n")
+    out
+}
+
+test "exports escape names and count cells" {
+    let f = read_csv("<a>,b\n1,\n2,x\n")
+    assert to_html(f).contains("&lt;a&gt;")
+    assert to_html(f).contains("Content-Security-Policy")
+    assert to_json(f).contains("\"name\":\"b\",\"type\":\"text\",\"missing\":1,\"distinct\":1")
+    assert to_json(read_csv("q\\z\n1\n")).contains("q\\\\z")
+    assert to_json(read_csv("\"a\nb\"\n1\n")).contains("\"name\":\"a\\nb\"")
+    assert to_html(read_csv("\"a'b\"\"c\"\n1\n")).contains("a&#39;b&quot;c")
+}

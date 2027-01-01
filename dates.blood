@@ -1,0 +1,73 @@
+namespace csvguard
+
+fn whole(text: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(text)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// Reads YYYY-MM-DD or a year-last date and rejects impossible dates.
+/// A time after a space or `T` is ignored.
+fn parse_date(text: str, month_first: bool) -> Option<(u64, u64, u64)> {
+    let day = ""
+    for c in text.chars() {
+        if c == ' ' || c == 'T' { break }
+        day.push_char(c)
+    }
+    let parts: Vec<str> = []
+    for p in day.replace("/", "-").split("-") { parts.push("$p") }
+    if parts.len() != 3 { return .None }
+    let year_first = parts[0].len() == 4
+    let year_at: u64 = if year_first { 0 } else { 2 }
+    if parts[year_at].len() != 4 { return .None }
+    let y = whole(parts[year_at])?
+    let us = month_first && !year_first
+    let m = whole(parts[if us { 0 } else { 1 }])?
+    let d = whole(parts[if us { 1 } else { 2 - year_at }])?
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
+    let last = if m == 2 {
+        if leap { 29 } else { 28 }
+    } else if m == 4 || m == 6 || m == 9 || m == 11 { 30 } else { 31 }
+    if y == 0 || m < 1 || m > 12 || d < 1 || d > last { return .None }
+    .Some((y, m, d))
+}
+
+fn weekday(y: u64, m: u64, d: u64) -> str {
+    let offsets: Vec<u64> = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4]
+    let names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    let year = if m < 3 { y - 1 } else { y }
+    let n = (year + year / 4 - year / 100 + year / 400 + offsets[m - 1] + d) % 7
+    "${names[n]}"
+}
+
+/// Adds year, month and weekday columns for date column `i`. Bad dates stay empty.
+pub fn date_parts(f: Frame, i: u64, month_first: bool) -> Frame {
+    let names = f.names.clone()
+    for part in ["year", "month", "weekday"] { names.push("${f.names[i]}_$part") }
+    let rows = f.rows.clone()
+    for r in 0..rows.len() {
+        if parse_date(rows[r][i], month_first) is .Some(date) {
+            rows[r].push("${date.0}")
+            rows[r].push("${date.1}")
+            rows[r].push(weekday(date.0, date.1, date.2))
+        } else {
+            for _ in 0..3u64 { rows[r].push("") }
+        }
+    }
+    Frame { names, rows }
+}
+
+test "date parts in both orders, invalid left empty" {
+    let f = read_with("d\n2026-12-30\n30/12/2026\n29-02-2025\nhello\n", false)
+    let out = to_csv(date_parts(f, 0, false))
+    assert out.contains("2026-12-30,2026,12,Wed")
+    assert out.contains("30/12/2026,2026,12,Wed")
+    assert out.contains("29-02-2025,,,") && out.contains("hello,,,")
+}
+
+test "times are ignored and month can come first" {
+    let f = read_with("d\n2026-12-30T10:15:00\n12/30/2026 09:00\n", false)
+    let out = to_csv(date_parts(f, 0, true))
+    assert out.contains("10:15:00,2026,12,Wed") && out.contains("09:00,2026,12,Wed")
+}

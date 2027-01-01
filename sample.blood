@@ -1,0 +1,22 @@
+namespace csvguard
+
+pub fn rename(f: Frame, i: u64, to: str) -> Frame {
+    let names = f.names.clone()
+    names[i] = to.clone()
+    Frame { names, rows: f.rows.clone() }
+}
+
+/// Up to `n` rows chosen by the same seeded shuffle as `split`, so it repeats.
+pub fn sample(f: Frame, n: u64) -> Frame {
+    let shuffled = split(f, 0).0
+    take(shuffled, 0, n)
+}
+
+test "rename and sample" {
+    let f = read_with("a\n1\n2\n3\n4\n", false)
+    assert to_csv(rename(f, 0, "b")).starts_with("b\n")
+    let s = sample(f, 2)
+    assert s.rows.len() == 2 && s.rows[0][0] != s.rows[1][0]
+    assert to_csv(sample(f, 2)) == to_csv(s)
+    assert sample(f, 9).rows.len() == 4
+}

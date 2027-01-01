@@ -1,0 +1,259 @@
+namespace csvguard
+
+fn with(f: Frame, rows: Vec<Vec<str>>) -> Frame { Frame { names: f.names.clone(), rows: rows.clone() } }
+
+/// Rows from `from` up to but not including `to`.
+pub fn take(f: Frame, from: u64, to: u64) -> Frame {
+    let rows: Vec<Vec<str>> = []
+    for r in 0..f.rows.len() {
+        if r >= from && r < to { rows.push(f.rows[r].clone()) }
+    }
+    with(f, rows)
+}
+
+/// Keeps the columns at `picked`, in that order.
+pub fn pick(f: Frame, picked: Vec<u64>) -> Frame {
+    let names: Vec<str> = []
+    for i in picked { names.push(f.names[i].clone()) }
+    let rows: Vec<Vec<str>> = []
+    for row in f.rows {
+        let out: Vec<str> = []
+        for i in picked { out.push(row[i].clone()) }
+        rows.push(out)
+    }
+    Frame { names, rows }
+}
+
+/// Compares as numbers when both sides parse, otherwise only == != and has.
+fn matches(cell: str, op: str, value: str) -> bool {
+    if op == "has" { return cell.contains(value) }
+    if number(cell) is .Some(a) && number(value) is .Some(b) {
+        if op == "==" { return a == b }
+        if op == "!=" { return a != b }
+        if op == "gt" { return a > b }
+        if op == "lt" { return a < b }
+        if op == "ge" { return a >= b }
+        if op == "le" { return a <= b }
+        return false
+    }
+    if op == "==" { cell == value } else { op == "!=" && cell != value }
+}
+
+pub fn where_(f: Frame, i: u64, op: str, value: str) -> Frame {
+    let rows: Vec<Vec<str>> = []
+    for row in f.rows {
+        if matches(row[i], op, value) { rows.push(row.clone()) }
+    }
+    with(f, rows)
+}
+
+/// Sorts by a column: numbers first by value, then text. Empty cells go last.
+pub fn sort_by_col(f: Frame, i: u64, descending: bool) -> Frame {
+    let rows = f.rows.clone()
+    rows.sort_by(|a: Vec<str>, b: Vec<str>| -> std.Ordering {
+        let x = number(a[i])
+        let y = number(b[i])
+        let up: std.Ordering = if x is .Some(p) && y is .Some(q) {
+            order(p, q)
+        } else if x is .Some(_) {
+            .Less
+        } else if y is .Some(_) {
+            .Greater
+        } else {
+            a[i].cmp(b[i])
+        }
+        if a[i].is_empty() != b[i].is_empty() {
+            if a[i].is_empty() { std.Ordering.Greater } else { std.Ordering.Less }
+        } else if descending { up.reverse() } else { up }
+    })
+    with(f, rows)
+}
+
+fn distinct(f: Frame, i: u64) -> Vec<str> {
+    let seen: Map<str, bool> = Map.new()
+    let out: Vec<str> = []
+    for row in f.rows {
+        if !seen.contains_str(row[i]) {
+            seen.insert(row[i].clone(), true)
+            out.push(row[i].clone())
+        }
+    }
+    out
+}
+
+/// Row numbers for each distinct entry of column `i`, in first-seen order.
+fn index_rows(f: Frame, i: u64) -> (Vec<str>, Vec<Vec<u64>>) {
+    let slots: Map<str, u64> = Map.new()
+    let keys: Vec<str> = []
+    let members: Vec<Vec<u64>> = []
+    for r in 0..f.rows.len() {
+        let key = f.rows[r][i].clone()
+        if !slots.contains_str(key) {
+            slots.insert(key.clone(), keys.len())
+            keys.push(key.clone())
+            members.push([])
+        }
+        let at = slots.get_str(key) ?? 0
+        members[at].push(r)
+    }
+    (keys, members)
+}
+
+/// Groups by column `key` and reduces column `value` with count, sum, mean, min or max.
+pub fn group(f: Frame, key: u64, value: u64, how: str) -> Frame {
+    let rows: Vec<Vec<str>> = []
+    let index = index_rows(f, key)
+    for n in 0..index.0.len() {
+        let k = index.0[n].clone()
+        let v: Vec<f64> = []
+        for r in index.1[n] {
+            if number(f.rows[r][value]) is .Some(x) { v.push(x) }
+        }
+        v.sort_by(|a: f64, b: f64| -> std.Ordering { order(a, b) })
+        let result = if how == "count" {
+            "${v.len()}"
+        } else if v.is_empty() {
+            ""
+        } else if how == "min" {
+            "${v[0]}"
+        } else if how == "max" {
+            "${v[v.len() - 1]}"
+        } else if how == "sum" {
+            let total = 0.0
+            for x in v { total += x }
+            "$total"
+        } else {
+            "${mean(v)}"
+        }
+        rows.push([k, result])
+    }
+    Frame { names: [f.names[key].clone(), "${how}_${f.names[value]}"], rows }
+}
+
+pub fn drop_missing(f: Frame) -> Frame {
+    let rows: Vec<Vec<str>> = []
+    for row in f.rows {
+        let full = true
+        for cell in row { if cell.is_empty() { full = false } }
+        if full { rows.push(row.clone()) }
+    }
+    with(f, rows)
+}
+
+/// Fills empty cells with mean, median, mode, or the given text.
+pub fn fill(f: Frame, i: u64, how: str) -> Frame {
+    let v = sorted_numbers(f, i)
+    let replacement = if how == "mean" && !v.is_empty() {
+        "${mean(v)}"
+    } else if how == "median" && !v.is_empty() {
+        "${(v[(v.len() - 1) / 2] + v[v.len() / 2]) / 2.0}"
+    } else if how == "mode" {
+        let best = ""
+        let most: u64 = 0
+        let index = index_rows(f, i)
+        for n in 0..index.0.len() {
+            if index.0[n].is_empty() { continue }
+            if index.1[n].len() > most {
+                most = index.1[n].len()
+                best = index.0[n].clone()
+            }
+        }
+        best
+    } else {
+        how.clone()
+    }
+    let rows = f.rows.clone()
+    for r in 0..rows.len() {
+        if rows[r][i].is_empty() { rows[r][i] = replacement.clone() }
+    }
+    with(f, rows)
+}
+
+/// Rescales a numeric column: `minmax` to 0..1, otherwise z-score.
+pub fn scale(f: Frame, i: u64, how: str) -> Frame {
+    let v = sorted_numbers(f, i)
+    if v.is_empty() { return with(f, f.rows) }
+    let center = if how == "minmax" { v[0] } else { mean(v) }
+    let spread = if how == "minmax" {
+        v[v.len() - 1] - v[0]
+    } else {
+        let squares = 0.0
+        for x in v { squares += (x - center) * (x - center) }
+        (squares / v.len().to_f64()).sqrt()
+    }
+    let rows = f.rows.clone()
+    for r in 0..rows.len() {
+        if number(rows[r][i]) is .Some(x) {
+            let y = if spread == 0.0 { 0.0 } else { (x - center) / spread }
+            rows[r][i] = "$y"
+        }
+    }
+    with(f, rows)
+}
+
+/// `label` replaces values with 0, 1, 2; `onehot` adds one 0/1 column per value.
+pub fn encode(f: Frame, i: u64, how: str) -> Frame {
+    let values = distinct(f, i)
+    let names = f.names.clone()
+    let rows = f.rows.clone()
+    if how == "onehot" {
+        for value in values { names.push("${f.names[i]}_$value") }
+    }
+    for r in 0..rows.len() {
+        let cell = rows[r][i].clone()
+        for k in 0..values.len() {
+            if how == "onehot" {
+                rows[r].push(if values[k] == cell { "1" } else { "0" })
+            } else if values[k] == cell {
+                rows[r][i] = "$k"
+            }
+        }
+    }
+    Frame { names, rows }
+}
+
+const MAX_JOIN_ROWS: u64 = 1000000
+
+/// Inner join on a shared column name. Returns `.None` if output would exceed `MAX_JOIN_ROWS`.
+pub fn join_checked(left: Frame, right: Frame, a: u64, b: u64) -> Option<Frame> {
+    let names = left.names.clone()
+    for j in 0..right.names.len() { if j != b { names.push(right.names[j].clone()) } }
+    let index = index_rows(right, b)
+    let slots: Map<str, u64> = Map.new()
+    for n in 0..index.0.len() { slots.insert(index.0[n].clone(), n) }
+    let projected: u64 = 0
+    for l in left.rows {
+        if !slots.contains_str(l[a]) { continue }
+        let n = slots.get_str(l[a]) ?? 0
+        let add = index.1[n].len()
+        if add > MAX_JOIN_ROWS || projected > MAX_JOIN_ROWS - add { return .None }
+        projected += add
+    }
+    let rows: Vec<Vec<str>> = []
+    for l in left.rows {
+        if !slots.contains_str(l[a]) { continue }
+        let n = slots.get_str(l[a]) ?? 0
+        for m in index.1[n] {
+            let out = l.clone()
+            for j in 0..right.rows[m].len() { if j != b { out.push(right.rows[m][j].clone()) } }
+            rows.push(out)
+        }
+    }
+    .Some(Frame { names, rows })
+}
+
+test "filter, sort, group and join" {
+    let f = read_csv("k,v\nb,5\na,1\nb,3\n")
+    assert where_(f, 1, "gt", "2").rows.len() == 2
+    assert sort_by_col(f, 1, true).rows[0][1] == "5"
+    assert group(f, 0, 1, "sum").rows[0][1] == "8.0"
+    assert join_checked(f, read_csv("k,n\na,x\n"), 0, 0) is .Some(j) && j.rows.len() == 1
+}
+
+test "fill, scale and encode" {
+    let f = read_csv("c,n\nx,1\ny,\nx,3\n")
+    assert fill(f, 1, "mean").rows[1][1] == "2.0"
+    assert scale(f, 1, "minmax").rows[2][1] == "1.0"
+    assert encode(f, 0, "label").rows[1][0] == "1"
+    assert encode(f, 0, "onehot").names.len() == 4
+}

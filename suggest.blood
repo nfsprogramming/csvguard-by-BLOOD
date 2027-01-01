@@ -1,0 +1,38 @@
+namespace csvguard
+
+fn safe_rule_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for c in name.chars() {
+        if c <= 32 || c == 127 || c == '#' || c == '|' { return false }
+    }
+    true
+}
+
+/// Drafts rules that the given data already satisfies, for the user to review.
+pub fn suggest(f: Frame) -> str {
+    let out = "# drafted from current data: review before relying on these\n"
+    for i in 0..f.names.len() {
+        let name = f.names[i].clone()
+        if !safe_rule_name(name) { continue }
+        let present: u64 = 0
+        for row in f.rows { if !row[i].is_empty() { present += 1 } }
+        if present == 0 { continue }
+        if present == f.rows.len() { out.push("$name required\n") }
+        if distinct(f, i).len() == f.rows.len() { out.push("$name unique\n") }
+        if is_numeric(f, i) {
+            let v = sorted_numbers(f, i)
+            out.push("$name number\n$name min ${v[0]}\n$name max ${v[v.len() - 1]}\n")
+        }
+    }
+    out
+}
+
+test "suggested rules pass on their own data" {
+    let f = read_csv("id,age\n1,20\n2,\n")
+    let rules = suggest(f)
+    assert rules.contains("id unique") && !rules.contains("age required")
+    for rule in rules.lines() {
+        if !rule.starts_with("#") { assert check_rule(f, "$rule").is_empty() }
+    }
+    assert !suggest(read_csv("\"bad\nname\",\"a|b\"\n1,2\n")).contains("bad")
+}

@@ -1,0 +1,46 @@
+namespace csvguard
+
+/// Groups by one or more columns using length-prefixed keys so no cell byte sequence can collide.
+pub fn group_many(f: Frame, keys: Vec<u64>, value: u64, how: str) -> Frame {
+    let rows: Vec<Vec<str>> = []
+    for row in f.rows {
+        let joined = ""
+        for k in keys {
+            joined.push("${row[k].len()}:${row[k]}|")
+        }
+        rows.push([joined, row[value].clone()])
+    }
+    let grouped = group(Frame { names: ["key", f.names[value].clone()], rows }, 0, 1, how)
+    let names: Vec<str> = []
+    for k in keys { names.push(f.names[k].clone()) }
+    names.push(grouped.names[1].clone())
+    let out: Vec<Vec<str>> = []
+    for row in grouped.rows {
+        let cells: Vec<str> = []
+        let encoded = row[0].clone()
+        let pos: u64 = 0
+        for _ in 0..keys.len() {
+            let colon = encoded.find_from(":", pos) catch { std.NotFound { .. } => pos }
+            let size = whole("${encoded[pos..colon]}") ?? 0
+            let start = colon + 1
+            let finish = start + size
+            cells.push("${encoded[start..finish]}")
+            pos = finish + 1
+        }
+        cells.push(row[1].clone())
+        out.push(cells)
+    }
+    Frame { names, rows: out }
+}
+
+test "group by two columns" {
+    let f = read_with("d,y,m\nai,1,10\nai,2,20\nai,1,30\ncs,1,5\n", false)
+    let g = group_many(f, [0, 1], 2, "sum")
+    assert to_csv(g) == "d,y,sum_m\nai,1,40.0\nai,2,20.0\ncs,1,5.0\n"
+}
+
+test "group by columns containing separator bytes" {
+    let f = read_with("a,b,m\nx\u{1F}y,z,10\nx,y\u{1F}z,20\n", false)
+    let g = group_many(f, [0, 1], 2, "sum")
+    assert g.rows.len() == 2 && g.rows[0][2] == "10.0" && g.rows[1][2] == "20.0"
+}

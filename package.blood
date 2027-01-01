@@ -1,0 +1,6 @@
+Package {
+    name: "csvguard"
+    version: "1.6.0"
+    entry: "csvguard.main"
+    caps: [.Env, .Fs, .Stdio]
+}

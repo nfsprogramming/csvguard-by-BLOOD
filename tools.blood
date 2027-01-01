@@ -1,0 +1,248 @@
+namespace csvguard
+
+fn order(a: f64, b: f64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+pub fn column(f: Frame, name: str) -> Option<u64> {
+    for i in 0..f.names.len() {
+        if f.names[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Numeric cells of column `i`, sorted.
+fn sorted_numbers(f: Frame, i: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for row in f.rows {
+        if number(row[i]) is .Some(x) { out.push(x) }
+    }
+    out.sort_by(|a: f64, b: f64| -> std.Ordering { order(a, b) })
+    out
+}
+
+fn mean(values: Vec<f64>) -> f64 {
+    let sum = 0.0
+    for x in values { sum += x }
+    if values.is_empty() { 0.0 } else { sum / values.len().to_f64() }
+}
+
+/// Quartiles by nearest lower rank; values beyond 1.5 IQR are outliers.
+fn outliers(v: Vec<f64>) -> u64 {
+    if v.len() < 4 { return 0 }
+    let q1 = v[(v.len() - 1) / 4]
+    let q3 = v[(v.len() - 1) * 3 / 4]
+    let reach = (q3 - q1) * 1.5
+    let n: u64 = 0
+    for x in v { if x < q1 - reach || x > q3 + reach { n += 1 } }
+    n
+}
+
+/// Min, max, mean, median and outlier count for each numeric column.
+pub fn stats(f: Frame) -> str {
+    let out = ""
+    for i in 0..f.names.len() {
+        let v = sorted_numbers(f, i)
+        if v.is_empty() || !is_numeric(f, i) { continue }
+        let n = v.len()
+        let median = (v[(n - 1) / 2] + v[n / 2]) / 2.0
+        out.push("${f.names[i]}: min ${v[0]}, max ${v[n - 1]}, mean ${mean(v)}, median $median, outliers ${outliers(v)}\n")
+    }
+    out
+}
+
+/// Replaces ASCII control characters (including ANSI ESC) to prevent terminal spoofing.
+pub fn clean_term(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c < 32 || c == 127 { out.push("?") } else { out.push_char(c) }
+    }
+    out
+}
+
+/// Share of each value in a label column, to spot class imbalance.
+pub fn balance(f: Frame, i: u64) -> str {
+    let index = index_rows(f, i)
+    let out = ""
+    for n in 0..index.0.len() {
+        let count = index.1[n].len()
+        out.push("'${clean_term(index.0[n])}': $count (${count * 100 / f.rows.len()}%)\n")
+    }
+    out
+}
+
+/// Pearson correlation for every pair of numeric columns.
+pub fn corr(f: Frame) -> str {
+    let numeric: Vec<bool> = []
+    for i in 0..f.names.len() { numeric.push(is_numeric(f, i)) }
+    let out = ""
+    for a in 0..f.names.len() {
+        if !numeric[a] { continue }
+        for b in (a + 1)..f.names.len() {
+            if !numeric[b] { continue }
+            let xs: Vec<f64> = []
+            let ys: Vec<f64> = []
+            for row in f.rows {
+                if number(row[a]) is .Some(x) && number(row[b]) is .Some(y) {
+                    xs.push(x)
+                    ys.push(y)
+                }
+            }
+            if xs.len() < 2 { continue }
+            let mx = mean(xs)
+            let my = mean(ys)
+            let xy = 0.0
+            let xx = 0.0
+            let yy = 0.0
+            for i in 0..xs.len() {
+                xy += (xs[i] - mx) * (ys[i] - my)
+                xx += (xs[i] - mx) * (xs[i] - mx)
+                yy += (ys[i] - my) * (ys[i] - my)
+            }
+            if xx == 0.0 || yy == 0.0 { continue }
+            out.push("${f.names[a]} ~ ${f.names[b]}: ${xy / (xx * yy).sqrt()}\n")
+        }
+    }
+    out
+}
+
+/// Drops duplicate rows, then fills empty numeric cells with the column median.
+pub fn clean(f: Frame) -> Frame {
+    let rows: Vec<Vec<str>> = []
+    let seen: Map<str, bool> = Map.new()
+    for row in f.rows {
+        let key = to_line(row)
+        if seen.contains_str(key) { continue }
+        seen.insert(key, true)
+        rows.push(row.clone())
+    }
+    let unique = Frame { names: f.names.clone(), rows }
+    let filled = unique.rows.clone()
+    for i in 0..f.names.len() {
+        let v = sorted_numbers(unique, i)
+        let present: u64 = 0
+        for row in unique.rows { if !row[i].is_empty() { present += 1 } }
+        if v.is_empty() || v.len() != present { continue }
+        let median = (v[(v.len() - 1) / 2] + v[v.len() / 2]) / 2.0
+        for r in 0..filled.len() {
+            if filled[r][i].is_empty() { filled[r][i] = "$median" }
+        }
+    }
+    Frame { names: f.names.clone(), rows: filled }
+}
+
+fn neutralize_formula(cell: str) -> str {
+    if cell.is_empty() || number(cell) is .Some(_) { return cell.clone() }
+    let first = cell.byte(0)
+    if first == 61 || first == 43 || first == 45 || first == 64 || first == 9 || first == 13 {
+        "'$cell"
+    } else {
+        cell.clone()
+    }
+}
+
+fn to_line_with(cells: Vec<str>, safe: bool) -> str {
+    let out = ""
+    let first = true
+    for raw in cells {
+        let cell = if safe { neutralize_formula(raw) } else { raw.clone() }
+        if !first { out.push(",") }
+        first = false
+        if cell.contains(",") || cell.contains("\"") || cell.contains("\n") || cell.contains("\r") {
+            out.push("\"${cell.replace("\"", "\"\"")}\"")
+        } else {
+            out.push("$cell")
+        }
+    }
+    out
+}
+
+fn to_line(cells: Vec<str>) -> str { to_line_with(cells, false) }
+
+pub fn to_csv(f: Frame) -> str {
+    let out = "${to_line_with(f.names, false)}\n"
+    for row in f.rows { out.push("${to_line_with(row, false)}\n") }
+    out
+}
+
+/// Like `to_csv`, but prefixes `'` on non-numeric cells starting with spreadsheet formula triggers.
+pub fn to_csv_safe(f: Frame) -> str {
+    let out = "${to_line_with(f.names, true)}\n"
+    for row in f.rows { out.push("${to_line_with(row, true)}\n") }
+    out
+}
+
+/// Seeded shuffle, then about `percent` of rows go to the test set.
+pub fn split(f: Frame, percent: u64) -> (Frame, Frame) {
+    let rows = f.rows.clone()
+    let state: u64 = 42
+    for i in 0..rows.len() {
+        state = state * 48271 % 2147483647
+        let j = i + state % (rows.len() - i)
+        let held = rows[i].clone()
+        rows[i] = rows[j].clone()
+        rows[j] = held
+    }
+    let cut = (rows.len() * percent + 50) / 100
+    let test_rows: Vec<Vec<str>> = []
+    let train_rows: Vec<Vec<str>> = []
+    for i in 0..rows.len() {
+        if i < cut { test_rows.push(rows[i].clone()) } else { train_rows.push(rows[i].clone()) }
+    }
+    (Frame { names: f.names.clone(), rows: train_rows }, Frame { names: f.names.clone(), rows: test_rows })
+}
+
+test "clean removes duplicates and fills medians" {
+    let f = read_csv("a,b\n1,10\n1,10\n2,\n3,30\n")
+    assert to_csv(clean(f)) == "a,b\n1,10\n2,20.0\n3,30\n"
+}
+
+test "split keeps every row" {
+    let parts = split(read_csv("a\n1\n2\n3\n4\n5\n"), 40)
+    assert parts.1.rows.len() == 2 && parts.0.rows.len() == 3
+}
+
+test "outliers, balance, corr and quoting" {
+    let f = read_csv("x,y\n1,2\n2,4\n3,6\n4,8\n100,200\n")
+    assert stats(f).contains("outliers 1")
+    assert corr(f).contains("x ~ y")
+    assert balance(f, 0).contains("20%")
+    assert to_csv(read_csv("n\n\"a, b\"\n")) == "n\n\"a, b\"\n"
+}
+
+/// Splits each class of column `i` separately so both files keep its proportions.
+pub fn split_by(f: Frame, percent: u64, i: u64) -> (Frame, Frame) {
+    let train_rows: Vec<Vec<str>> = []
+    let test_rows: Vec<Vec<str>> = []
+    for value in distinct(f, i) {
+        let parts = split(where_exact(f, i, value), percent)
+        for row in parts.0.rows { train_rows.push(row.clone()) }
+        for row in parts.1.rows { test_rows.push(row.clone()) }
+    }
+    (Frame { names: f.names.clone(), rows: train_rows }, Frame { names: f.names.clone(), rows: test_rows })
+}
+
+fn where_exact(f: Frame, i: u64, value: str) -> Frame {
+    let rows: Vec<Vec<str>> = []
+    for row in f.rows { if row[i] == value { rows.push(row.clone()) } }
+    Frame { names: f.names.clone(), rows }
+}
+
+test "stratified split keeps class shares" {
+    let parts = split_by(read_csv("y\na\na\na\na\nb\nb\nb\nb\n"), 25, 0)
+    assert parts.1.rows.len() == 2 && parts.0.rows.len() == 6
+    assert distinct(parts.1, 0).len() == 2
+}
+
+test "quoted cells may span lines" {
+    let f = read_csv("a,b\n\"one\ntwo\",3\n")
+    assert f.rows.len() == 1 && f.rows[0][0] == "one\ntwo"
+}
+
+test "security helpers: crlf quoting, formula neutralization and ansi stripping" {
+    let crlf = Frame { names: ["a"], rows: [["x\ry"]] }
+    assert to_csv(crlf) == "a\n\"x\ry\"\n"
+    let formulas = Frame { names: ["x"], rows: [["=1+1"], ["-5"], ["-text"], ["+cmd"], ["@sum"]] }
+    assert to_csv_safe(formulas) == "x\n'=1+1\n-5\n'-text\n'+cmd\n'@sum\n"
+    assert clean_term("ok\u{1B}[31mred") == "ok?[31mred"
+}

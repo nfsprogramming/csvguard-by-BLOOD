@@ -1,0 +1,178 @@
+namespace csvguard
+
+fn spread_of(v: Vec<f64>) -> f64 {
+    if v.is_empty() { return 0.0 }
+    let m = mean(v)
+    let squares = 0.0
+    for x in v { squares += (x - m) * (x - m) }
+    (squares / v.len().to_f64()).sqrt()
+}
+
+fn is_numeric(f: Frame, i: u64) -> bool {
+    let any = false
+    for row in f.rows {
+        if row[i].is_empty() { continue }
+        if number(row[i]) is .None { return false }
+        any = true
+    }
+    any
+}
+
+/// ID columns and text with over 50 values make poor features, so fit leaves them.
+pub fn skipped(f: Frame, i: u64) -> bool {
+    let name = f.names[i].clone()
+    let values = distinct(f, i).len()
+    let id_like = name == "id" || name.ends_with("Id") || name.ends_with("ID") || name.ends_with("_id")
+    (id_like && values == f.rows.len()) || (!is_numeric(f, i) && values > 50)
+}
+
+fn escape_field(text: str) -> str {
+    text.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r")
+}
+
+fn unescape_field(text: str) -> str {
+    let out = ""
+    let esc = false
+    for c in text.chars() {
+        if esc {
+            if c == 't' { out.push("\t") } else if c == 'n' { out.push("\n") } else if c == 'r' { out.push("\r") } else { out.push_char(c) }
+            esc = false
+        } else if c == '\\' {
+            esc = true
+        } else {
+            out.push_char(c)
+        }
+    }
+    if esc { out.push("\\") }
+    out
+}
+
+/// Learns preprocessing from training data: one tab-separated step per column.
+pub fn fit(train: Frame, target: str) -> str {
+    let recipe = ""
+    for i in 0..train.names.len() {
+        let name = train.names[i].clone()
+        if name == target || skipped(train, i) { continue }
+        if is_numeric(train, i) {
+            let v = sorted_numbers(train, i)
+            let median = (v[(v.len() - 1) / 2] + v[v.len() / 2]) / 2.0
+            let filled = sorted_numbers(fill(train, i, "median"), i)
+            recipe.push("num\t${escape_field(name)}\t$median\t${mean(filled)}\t${spread_of(filled)}\n")
+        } else {
+            recipe.push("cat\t${escape_field(name)}")
+            for value in distinct(train, i) {
+                if !value.is_empty() { recipe.push("\t${escape_field(value)}") }
+            }
+            recipe.push("\n")
+        }
+    }
+    recipe
+}
+
+/// Applies a saved recipe. Unseen or empty categories become -1.
+pub fn apply(f: Frame, recipe: str) -> Option<Frame> {
+    let rows = f.rows.clone()
+    for line in recipe.lines() {
+        if line.trim().is_empty() { continue }
+        let parts: Vec<str> = []
+        for part in line.split("\t") { parts.push("$part") }
+        if parts.len() < 2 { return .None }
+        let i = column(f, unescape_field(parts[1]))?
+        for r in 0..rows.len() {
+            let cell = rows[r][i].clone()
+            if parts[0] == "num" {
+                if parts.len() < 5 { return .None }
+                let used = if cell.is_empty() { number(parts[2])? } else { number(cell)? }
+                let center = number(parts[3])?
+                let spread = number(parts[4])?
+                let scaled = if spread == 0.0 { 0.0 } else { (used - center) / spread }
+                if !is_finite(scaled) { return .None }
+                rows[r][i] = "$scaled"
+            } else if parts[0] == "cat" {
+                let found = "-1"
+                for k in 2..parts.len() {
+                    if unescape_field(parts[k]) == cell { found = "${k - 2}" }
+                }
+                rows[r][i] = found
+            } else {
+                return .None
+            }
+        }
+    }
+    .Some(Frame { names: f.names.clone(), rows })
+}
+
+/// Warns about test rows copied from training and columns that nearly equal the target.
+pub fn leak(train: Frame, test_set: Frame, target: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    for row in train.rows { seen.insert(to_line(row), true) }
+    let copied: u64 = 0
+    for row in test_set.rows {
+        if seen.contains_str(to_line(row)) { copied += 1 }
+    }
+    if copied > 0 { out.push("$copied test row(s) also appear in train") }
+    if column(train, target) is .Some(t) {
+        for i in 0..train.names.len() {
+            if i == t || !is_numeric(train, i) || !is_numeric(train, t) { continue }
+            let pair = pick(train, [i, t])
+            let line = corr(pair)
+            if line.contains(": 0.99") || line.contains(": -0.99") || line.contains(": 1.0") || line.contains(": -1.0") {
+                out.push("column '${clean_term(train.names[i])}' almost duplicates target '${clean_term(target)}'")
+            }
+        }
+    }
+    out
+}
+
+/// Flags numeric means that moved over half a train std, and unseen categories.
+pub fn drift(train: Frame, new_data: Frame) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..train.names.len() {
+        let name = train.names[i].clone()
+        if column(new_data, name) is .Some(j) {
+            if is_numeric(train, i) {
+                let a = sorted_numbers(train, i)
+                let b = sorted_numbers(new_data, j)
+                if b.is_empty() { continue }
+                let shift = (mean(b) - mean(a)).abs()
+                if shift > spread_of(a) * 0.5 { out.push("${clean_term(name)}: mean moved from ${mean(a)} to ${mean(b)}") }
+            } else {
+                let known = distinct(train, i)
+                for value in distinct(new_data, j) {
+                    let seen = false
+                    for k in known { if k == value { seen = true } }
+                    if !seen { out.push("${clean_term(name)}: new value '${clean_term(value)}'") }
+                }
+            }
+        } else {
+            out.push("${clean_term(name)}: column is missing")
+        }
+    }
+    out
+}
+
+test "fit on train applies the same scale and codes to test" {
+    let recipe = fit(read_csv("n,c,y\n1,a,0\n3,b,1\n"), "y")
+    let result = apply(read_csv("n,c,y\n5,z,1\n,b,0\n"), recipe)
+    assert result is .Some(f) && f.rows[0][0] == "3.0" && f.rows[0][1] == "-1" && f.rows[1][1] == "1"
+}
+
+test "leak and drift are reported" {
+    let train = read_csv("x,y,c\n1,2,a\n2,4,a\n3,6,a\n")
+    assert leak(train, read_csv("x,y,c\n1,2,a\n"), "y").len() == 2
+    assert drift(train, read_csv("x,y,c\n9,4,b\n")).len() == 2
+}
+
+test "fit skips ids and stats skip mixed columns" {
+    let f = read_csv("PassengerId,t\n1,5\n2,A7\n")
+    assert !fit(f, "").contains("PassengerId")
+    assert !stats(f).contains("t:") && corr(f).is_empty()
+}
+
+test "recipe escapes tabs and newlines and rejects unknown steps" {
+    let recipe = fit(read_csv("c\n\"a\tb\nc\"\n"), "")
+    assert recipe.contains("\\t") && recipe.contains("\\n")
+    assert apply(read_csv("c\n\"a\tb\nc\"\n"), recipe) is .Some(r) && r.rows[0][0] == "0"
+    assert apply(read_csv("c\na\n"), "bogus\tc\n") is .None
+}

@@ -1,0 +1,106 @@
+namespace csvguard
+
+/// A table stored as rows of text. Numbers are parsed when needed.
+pub struct Frame { names: Vec<str>, rows: Vec<Vec<str>> }
+
+
+/// Splits one CSV line, honouring quotes and doubled quotes.
+fn split_line(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cell = ""
+    let quoted = false
+    let closed = false
+    for c in line.chars() {
+        if c == '"' {
+            if quoted {
+                quoted = false
+                closed = true
+            } else {
+                if closed { cell.push("\"") }
+                quoted = true
+                closed = false
+            }
+        } else {
+            closed = false
+            if c == ',' && !quoted {
+                out.push(cell.trim().clone())
+                cell = ""
+            } else {
+                cell.push_char(c)
+            }
+        }
+    }
+    out.push(cell.trim().clone())
+    out
+}
+
+/// Reads CSV text. The first line is the header. Quoted cells cannot span lines.
+/// Spellings that data exports commonly use for a missing value.
+fn is_marker(cell: str) -> bool {
+    cell == "NA" || cell == "N/A" || cell == "NaN" || cell == "nan" || cell == "null" || cell == "NULL"
+}
+
+priv fn read_csv(text: str) -> Frame { read_with(text, false) }
+
+/// Like `read_csv`, but `keep_na` leaves markers such as NA as ordinary text.
+pub fn read_with(text: str, keep_na: bool) -> Frame {
+    let names: Vec<str> = []
+    let rows: Vec<Vec<str>> = []
+    let pending = ""
+    let quotes: u64 = 0
+    let body = text.replace("\u{FEFF}", "")
+    for part in body.lines() {
+        // a record continues while its quotes are unbalanced; count incrementally (O(n))
+        if !pending.is_empty() { pending.push("\n") }
+        pending.push("$part")
+        for c in part.chars() { if c == '"' { quotes += 1 } }
+        if quotes % 2 == 1 { continue }
+        let line = pending.clone()
+        pending = ""
+        quotes = 0
+        if line.trim().is_empty() { continue }
+        let cells = split_line(line)
+        if !keep_na && !names.is_empty() {
+            for c in 0..cells.len() {
+                if is_marker(cells[c]) { cells[c] = "" }
+            }
+        }
+        if names.is_empty() {
+            names = cells
+        } else {
+            while cells.len() < names.len() { cells.push("") }
+            rows.push(cells)
+        }
+    }
+    if !pending.trim().is_empty() {
+        let cells = split_line(pending)
+        if !keep_na && !names.is_empty() {
+            for c in 0..cells.len() {
+                if is_marker(cells[c]) { cells[c] = "" }
+            }
+        }
+        if names.is_empty() {
+            names = cells
+        } else {
+            while cells.len() < names.len() { cells.push("") }
+            rows.push(cells)
+        }
+    }
+    Frame { names, rows }
+}
+
+
+test "missing markers, byte order mark and CRLF" {
+    let f = read_csv("\u{FEFF}a,b\r\nNA,1\r\nnull,N/A\r\n")
+    assert f.names[0] == "a" && f.names[1] == "b"
+    assert f.rows[0][0] == "" && f.rows[1][0] == "" && f.rows[1][1] == "" && f.rows[0][1] == "1"
+}
+
+test "keep_na preserves the text" {
+    assert read_with("code\nNA\n", true).rows[0][0] == "NA"
+}
+
+test "unclosed quote at EOF is not dropped" {
+    let f = read_with("a,b\n\"unterminated,2\n3,4\n", false)
+    assert f.rows.len() == 1 && f.rows[0][0].starts_with("unterminated")
+}

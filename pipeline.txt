@@ -1,0 +1,3 @@
+# prepare data
+fit train.csv recipe.txt pass
+apply test.csv recipe.txt --out test_ready.csv

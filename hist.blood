@@ -1,0 +1,34 @@
+namespace csvguard
+
+/// A ten-bin text histogram of a numeric column. Bars are scaled to 40 marks.
+pub fn histogram(f: Frame, i: u64) -> str {
+    let v = sorted_numbers(f, i)
+    if v.is_empty() { return "no numeric values\n" }
+    let low = v[0]
+    let width = (v[v.len() - 1] - low) / 10.0
+    if width == 0.0 || !is_finite(width) { return "all ${v.len()} values equal $low\n" }
+    let counts: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for x in v {
+        let bin: u64 = 0
+        while bin < 9 && x >= low + width * (bin + 1).to_f64() { bin += 1 }
+        counts[bin] += 1
+    }
+    let most: u64 = 1
+    for c in counts { if c > most { most = c } }
+    let out = ""
+    for b in 0..10u64 {
+        let bar = ""
+        let marks = (counts[b] * 40 + most - 1) / most
+        for _ in 0..marks { bar.push("#") }
+        out.push("from ${low + width * b.to_f64()}: $bar ${counts[b]}\n")
+    }
+    out
+}
+
+test "histogram counts every value" {
+    let h = histogram(read_csv("x\n0\n1\n10\n10\n"), 0)
+    assert h.contains("from 0.0: ") && h.contains(" 2\n")
+    assert histogram(read_csv("x\n5\n5\n"), 0) == "all 2 values equal 5.0\n"
+    assert histogram(read_csv("x\na\n"), 0) == "no numeric values\n"
+    assert histogram(read_csv("x\n-1e308\n1e308\n"), 0).contains("all 2 values")
+}

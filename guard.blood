@@ -1,0 +1,129 @@
+namespace csvguard
+
+fn is_finite(x: f64) -> bool {
+    (std.f64.to_bits(x) & std.f64.INF) != std.f64.INF
+}
+
+fn number(text: str) -> Option<f64> {
+    try {
+        let x = std.num.parse_f64(text)?
+        if is_finite(x) { .Some(x) } else { .None }
+    } catch { std.Malformed { .. } => .None }
+}
+
+/// Checks one rule line: `column required|number|unique|date|min N|max N|in a|b|c`.
+/// Returns one message per failing row.
+pub fn check_rule(f: Frame, rule: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts: Vec<str> = []
+    for word in rule.split(" ") {
+        if !word.is_empty() { parts.push("$word") }
+    }
+    if parts.len() < 2 {
+        out.push("bad rule: ${clean_term(rule)}")
+        return out
+    }
+    let col = f.names.len()
+    for i in 0..f.names.len() {
+        if f.names[i] == parts[0] { col = i }
+    }
+    if col == f.names.len() {
+        out.push("missing column: ${clean_term(parts[0])}")
+        return out
+    }
+    let kind = parts[1].clone()
+    let limit: Option<f64> = if parts.len() > 2 { number(parts[2]) } else { .None }
+    let limited = kind == "min" || kind == "max"
+    let listed = kind == "in"
+    let known = limited || kind == "required" || kind == "number" || kind == "unique" || kind == "date" || (listed && parts.len() > 2)
+    if !known || (limited && limit is .None) {
+        out.push("bad rule: ${clean_term(rule)}")
+        return out
+    }
+    let seen: Map<str, bool> = Map.new()
+    let allowed: Map<str, bool> = Map.new()
+    if listed {
+        let text = ""
+        for k in 2..parts.len() {
+            if k > 2 { text.push(" ") }
+            text.push(parts[k])
+        }
+        for value in text.split("|") { allowed.insert("$value", true) }
+    }
+    for r in 0..f.rows.len() {
+        let cell = f.rows[r][col].clone()
+        let bad = if kind == "required" {
+            cell.is_empty()
+        } else if cell.is_empty() {
+            false
+        } else if listed {
+            !allowed.contains_str(cell)
+        } else if kind == "date" {
+            parse_date(cell, false) is .None
+        } else if kind == "unique" {
+            let again = seen.contains_str(cell)
+            seen.insert(cell.clone(), true)
+            again
+        } else if number(cell) is .Some(x) {
+            if kind == "min" { x < (limit ?? 0.0) } else if kind == "max" { x > (limit ?? 0.0) } else { false }
+        } else {
+            true
+        }
+        if bad { out.push("row ${r + 1}: ${clean_term(parts[0])} '${clean_term(cell)}' fails $kind") }
+    }
+    out
+}
+
+/// A short quality report for every column.
+pub fn profile(f: Frame) -> str {
+    let out = "rows: ${f.rows.len()}\n"
+    for i in 0..f.names.len() {
+        let missing: u64 = 0
+        let numeric: u64 = 0
+        let values: Map<str, bool> = Map.new()
+        for r in 0..f.rows.len() {
+            let cell = f.rows[r][i].clone()
+            if cell.is_empty() {
+                missing += 1
+                continue
+            }
+            if number(cell) is .Some(_) { numeric += 1 }
+            values.insert(cell.clone(), true)
+        }
+        let distinct = values.len()
+        let present = f.rows.len() - missing
+        let kind = if present == 0 { "empty" } else if numeric == present { "number" } else if numeric == 0 { "text" } else { "mixed" }
+        let note = if distinct == 1 && present > 1 { " (constant)" } else { "" }
+        out.push("${clean_term(f.names[i])}: $kind, missing $missing, distinct $distinct$note\n")
+    }
+    out
+}
+
+test "rules find bad rows" {
+    let f = read_csv("id,age\n1,20\n1,abc\n3,\n4,200\n")
+    assert check_rule(f, "id unique").len() == 1
+    assert check_rule(f, "age required").len() == 1
+    assert check_rule(f, "age number").len() == 1
+    assert check_rule(f, "age max 120").len() == 2
+    assert check_rule(f, "age max").len() == 1
+    assert check_rule(f, "name required").len() == 1
+}
+
+test "profile reports types and missing cells" {
+    let p = profile(read_csv("a,b\n1,x\n,x\n"))
+    assert p == "rows: 2\na: number, missing 1, distinct 1\nb: text, missing 0, distinct 1 (constant)\n"
+}
+
+test "allowed values and date rules" {
+    let f = read_with("city,d\nNew Delhi,2026-01-31\nchennai,31-02-2026\n,\n", false)
+    assert check_rule(f, "city in Chennai|New Delhi").len() == 1
+    assert check_rule(f, "d date").len() == 1
+    assert check_rule(f, "city in")[0].starts_with("bad rule")
+}
+
+test "non-finite floats do not bypass number, min or max rules" {
+    let f = read_with("x\nNaN\ninf\n-inf\n1e309\n10\n", true)
+    assert check_rule(f, "x number").len() == 4
+    assert check_rule(f, "x max 100").len() == 4
+    assert check_rule(f, "x min 0").len() == 4
+}

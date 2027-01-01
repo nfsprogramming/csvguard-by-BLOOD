@@ -1,0 +1,432 @@
+namespace csvguard
+
+const MAX_DATA_BYTES: u64 = 104857600
+const MAX_CONFIG_BYTES: u64 = 1048576
+
+const HELP: str = """
+usage: csvguard <command> <data.csv> [option]
+  run     <pipeline.txt>            run commands from a file, stop on failure
+  suggest <csv>                     draft rules from the data
+  version
+  html    <csv> <report.html>       shareable report page
+  json    <csv>                     column summary for scripts and CI
+  hist    <csv> <column>            text histogram of a numeric column
+  report  <csv>             column types, missing values, statistics, correlation
+  check   <csv> <rules>     validate rules (exit 1 on problems)
+  clean   <csv> <out.csv>   drop duplicates, fill empty numbers with the median
+  split   <csv> [percent] [column]  train.csv and test.csv; column keeps class shares
+  balance <csv> <column>    class distribution
+
+train/test safety:
+  fit   <train.csv> <recipe> [target]   learn fill, scale and codes from train only
+  apply <csv> <recipe> [--out file]     reuse them on test or new data
+  leak  <train.csv> <test.csv> [target] copied rows, columns that give away the target
+  drift <train.csv> <new.csv>           shifted means and unseen categories
+
+table commands (print CSV, or add --out file.csv):
+  head|tail <csv> [n]                   select|drop <csv> col1,col2
+  where <csv> <col> ==|!=|gt|lt|ge|le|has <value>
+  sort <csv> <col> [desc]               group <csv> <key[,key2]> <col> [count|sum|mean|min|max]
+  dropna <csv>                          fill <csv> <col> mean|median|mode|<value>
+  scale <csv> <col> minmax|zscore       encode <csv> <col> label|onehot
+  join <csv> <key> <other.csv>
+  rename <csv> <col> <new>              sample <csv> <n>
+  dates <csv> <col>                     add year, month and weekday columns
+                                        (--month-first for US dates)
+
+flags:
+  --keep-na    read NA, N/A, NaN and null as text
+  --safe-csv   prefix ' on non-numeric CSV output cells that start with = + - @ tab or CR
+"""
+
+fn read_text_safe(path: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)?.to_str()?
+}
+
+fn write_text_safe(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())?
+}
+
+fn format_csv(f: Frame, safe_csv: bool) -> str {
+    if safe_csv { to_csv_safe(f) } else { to_csv(f) }
+}
+
+/// Rejects absolute paths, Windows drive prefixes, control chars and `..` segments in pipelines.
+fn is_safe_rel_path(path: str) -> bool {
+    if path.is_empty() { return false }
+    for c in path.chars() {
+        if c < 32 || c == 127 { return false }
+    }
+    if path.starts_with("/") || path.starts_with("\\") { return false }
+    if path.len() >= 2 && path.byte(1) == 58 { return false }
+    for part in path.replace("\\", "/").split("/") {
+        if "$part" == ".." { return false }
+    }
+    true
+}
+
+fn valid_where_op(op: str) -> bool {
+    op == "==" || op == "!=" || op == "gt" || op == "lt" || op == "ge" || op == "le" || op == "has"
+}
+
+fn valid_group_op(how: str) -> bool {
+    how == "count" || how == "sum" || how == "mean" || how == "min" || how == "max"
+}
+
+fn empty_frame() -> Frame { Frame { names: [], rows: [] } }
+
+/// Commands that produce a new table. `a` holds the arguments after the file.
+priv fn transform(f: Frame, command: str, a: Vec<str>, keep_na: bool, month_first: bool, in_pipeline: bool) -> Option<Frame> needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let first = a.get_cloned(0) ?? ""
+    let second = a.get_cloned(1) ?? ""
+    let third = a.get_cloned(2) ?? ""
+    if command == "sample" {
+        if whole(first) is .Some(n) { return .Some(sample(f, n)) }
+        std.sys.Stdio.eprintln("sample needs a row count")
+        return .Some(empty_frame())
+    }
+    if command == "dropna" { return .Some(drop_missing(f)) }
+    if command == "head" || command == "tail" {
+        let n = if first.is_empty() { 5u64 } else {
+            if whole(first) is .Some(parsed) {
+                parsed
+            } else {
+                std.sys.Stdio.eprintln("$command needs a non-negative integer row count")
+                return .Some(empty_frame())
+            }
+        }
+        let len = f.rows.len()
+        let from = if command == "tail" && len > n { len - n } else { 0 }
+        return .Some(take(f, from, if command == "head" { n } else { len }))
+    }
+    if command == "select" || command == "drop" {
+        let named: Vec<u64> = []
+        for name in first.split(",") {
+            if column(f, "$name") is .Some(idx) {
+                named.push(idx)
+            } else {
+                std.sys.Stdio.eprintln("column not found: '${clean_term("$name")}'")
+                return .Some(empty_frame())
+            }
+        }
+        if command == "select" { return .Some(pick(f, named)) }
+        let kept: Vec<u64> = []
+        for i in 0..f.names.len() {
+            let gone = false
+            for d in named { if d == i { gone = true } }
+            if !gone { kept.push(i) }
+        }
+        return .Some(pick(f, kept))
+    }
+    if command == "group" && !first.is_empty() {
+        let keys: Vec<u64> = []
+        for name in first.split(",") {
+            if column(f, "$name") is .Some(k) {
+                keys.push(k)
+            } else {
+                std.sys.Stdio.eprintln("column not found: '${clean_term("$name")}'")
+                return .Some(empty_frame())
+            }
+        }
+        if column(f, second) is .Some(v) {
+            let how = if third.is_empty() { "mean" } else { third }
+            if !valid_group_op(how) {
+                std.sys.Stdio.eprintln("unknown group operation: '${clean_term(how)}' (expected count, sum, mean, min or max)")
+                return .Some(empty_frame())
+            }
+            return .Some(group_many(f, keys, v, how))
+        }
+        std.sys.Stdio.eprintln("column not found: '${clean_term(second)}'")
+        return .Some(empty_frame())
+    }
+    if column(f, first) is .None && !first.is_empty() {
+        std.sys.Stdio.eprintln("column not found: '${clean_term(first)}'")
+        return .Some(empty_frame())
+    }
+    let i = column(f, first)?
+    if command == "dates" { return .Some(date_parts(f, i, month_first)) }
+    if command == "rename" && !second.is_empty() { return .Some(rename(f, i, second)) }
+    if command == "where" && !second.is_empty() {
+        if !valid_where_op(second) {
+            std.sys.Stdio.eprintln("unknown operator: '${clean_term(second)}' (expected ==, !=, gt, lt, ge, le or has)")
+            return .Some(empty_frame())
+        }
+        return .Some(where_(f, i, second, third))
+    }
+    if command == "sort" { return .Some(sort_by_col(f, i, second == "desc")) }
+    if command == "fill" && !second.is_empty() { return .Some(fill(f, i, second)) }
+    if command == "scale" { return .Some(scale(f, i, second)) }
+    if command == "encode" { return .Some(encode(f, i, second)) }
+    if command == "join" {
+        if second.is_empty() { return .None }
+        if in_pipeline && !is_safe_rel_path(second) {
+            std.sys.Stdio.eprintln("refusing unsafe pipeline path: '${clean_term(second)}'")
+            return .Some(empty_frame())
+        }
+        if !std.sys.Fs.exists(second)? {
+            std.sys.Stdio.eprintln("file not found: '${clean_term(second)}'")
+            return .Some(empty_frame())
+        }
+        let other = read_with(read_text_safe(second, MAX_DATA_BYTES)?, keep_na)
+        if column(other, first) is .Some(j) {
+            if join_checked(f, other, i, j) is .Some(joined) {
+                return .Some(joined)
+            }
+            std.sys.Stdio.eprintln("join aborted: result exceeds row limit")
+            return .Some(empty_frame())
+        }
+        std.sys.Stdio.eprintln("column not found in right table: '${clean_term(first)}'")
+        return .Some(empty_frame())
+    }
+    .None
+}
+
+fn check_out_path(path: str, in_pipeline: bool) -> bool needs { std.sys.Stdio } {
+    if in_pipeline && !is_safe_rel_path(path) {
+        std.sys.Stdio.eprintln("refusing unsafe pipeline output path: '${clean_term(path)}'")
+        return false
+    }
+    true
+}
+
+fn execute(args: Vec<str>, in_pipeline: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let keep_na = false
+    let month_first = false
+    let safe_csv = false
+    let given: Vec<str> = []
+    for k in 0..args.len() {
+        let word = args.get_cloned(k) ?? ""
+        if word == "--keep-na" {
+            keep_na = true
+        } else if word == "--month-first" {
+            month_first = true
+        } else if word == "--safe-csv" {
+            safe_csv = true
+        } else {
+            given.push(word)
+        }
+    }
+    let command = given.get_cloned(0) ?? ""
+    let option = given.get_cloned(2) ?? ""
+    if given.get_cloned(1) is .Some(path) {
+        if in_pipeline && !is_safe_rel_path(path) {
+            std.sys.Stdio.eprintln("refusing unsafe pipeline path: '${clean_term(path)}'")
+            return 2
+        }
+        if !std.sys.Fs.exists(path)? {
+            std.sys.Stdio.eprintln("file not found: '${clean_term(path)}'")
+            return 2
+        }
+        let f = read_with(read_text_safe(path, MAX_DATA_BYTES)?, keep_na)
+        if command == "suggest" {
+            std.sys.Stdio.write_out(suggest(f))?
+            return 0
+        }
+        if command == "json" {
+            std.sys.Stdio.write_out(to_json(f))?
+            return 0
+        }
+        if command == "html" && !option.is_empty() {
+            if !check_out_path(option, in_pipeline) { return 2 }
+            write_text_safe(option, to_html(f))?
+            std.sys.Stdio.write_out("report saved to ${clean_term(option)}\n")?
+            return 0
+        }
+        if command == "hist" || command == "balance" {
+            if column(f, option) is .Some(i) {
+                std.sys.Stdio.write_out(if command == "hist" { histogram(f, i) } else { balance(f, i) })?
+                return 0
+            }
+            std.sys.Stdio.eprintln("column not found: '${clean_term(option)}'")
+            return 2
+        }
+        if command == "report" {
+            std.sys.Stdio.write_out("${profile(f)}\n${stats(f)}\n${corr(f)}")?
+            return 0
+        }
+        if command == "check" && !option.is_empty() {
+            if in_pipeline && !is_safe_rel_path(option) {
+                std.sys.Stdio.eprintln("refusing unsafe pipeline path: '${clean_term(option)}'")
+                return 2
+            }
+            if !std.sys.Fs.exists(option)? {
+                std.sys.Stdio.eprintln("file not found: '${clean_term(option)}'")
+                return 2
+            }
+            let problems: u64 = 0
+            for line in read_text_safe(option, MAX_CONFIG_BYTES)?.lines() {
+                let rule = line.trim().clone()
+                if rule.is_empty() || rule.starts_with("#") { continue }
+                for message in check_rule(f, rule) {
+                    std.sys.Stdio.write_out("$message\n")?
+                    problems += 1
+                }
+            }
+            std.sys.Stdio.write_out("$problems problem(s)\n")?
+            return if problems == 0 { 0 } else { 1 }
+        }
+        if command == "clean" && !option.is_empty() {
+            if !check_out_path(option, in_pipeline) { return 2 }
+            let result = clean(f)
+            write_text_safe(option, format_csv(result, safe_csv))?
+            std.sys.Stdio.write_out("${f.rows.len()} rows in, ${result.rows.len()} rows out\n")?
+            return 0
+        }
+        if command == "split" {
+            let percent = if option.is_empty() { 20 } else {
+                std.num.parse_u64(option) catch {
+                    std.Malformed { .. } => 101,
+                    std.Overflow { .. } => 101,
+                }
+            }
+            if percent <= 100 {
+                let by = given.get_cloned(3) ?? ""
+                if !by.is_empty() && column(f, by) is .None {
+                    std.sys.Stdio.eprintln("column not found: '${clean_term(by)}'")
+                    return 2
+                }
+                let parts = if column(f, by) is .Some(i) { split_by(f, percent, i) } else { split(f, percent) }
+                write_text_safe("train.csv", format_csv(parts.0, safe_csv))?
+                write_text_safe("test.csv", format_csv(parts.1, safe_csv))?
+                std.sys.Stdio.write_out("train ${parts.0.rows.len()}, test ${parts.1.rows.len()}\n")?
+                return 0
+            }
+            std.sys.Stdio.eprintln("split percent must be an integer between 0 and 100")
+            return 2
+        }
+        if command == "fit" && !option.is_empty() {
+            if !check_out_path(option, in_pipeline) { return 2 }
+            let target = given.get_cloned(3) ?? ""
+            write_text_safe(option, fit(f, target))?
+            std.sys.Stdio.write_out("recipe saved to ${clean_term(option)}\n")?
+            for i in 0..f.names.len() {
+                if f.names[i] != target && skipped(f, i) {
+                    std.sys.Stdio.write_out("left unchanged: ${clean_term(f.names[i])}\n")?
+                }
+            }
+            return 0
+        }
+        if command == "apply" && !option.is_empty() {
+            if in_pipeline && !is_safe_rel_path(option) {
+                std.sys.Stdio.eprintln("refusing unsafe pipeline path: '${clean_term(option)}'")
+                return 2
+            }
+            if !std.sys.Fs.exists(option)? {
+                std.sys.Stdio.eprintln("file not found: '${clean_term(option)}'")
+                return 2
+            }
+            if apply(f, read_text_safe(option, MAX_CONFIG_BYTES)?) is .Some(result) {
+                let out_path = if (given.get_cloned(3) ?? "") == "--out" { given.get_cloned(4) ?? "" } else { "" }
+                if out_path.is_empty() {
+                    std.sys.Stdio.write_out(format_csv(result, safe_csv))?
+                } else {
+                    if !check_out_path(out_path, in_pipeline) { return 2 }
+                    write_text_safe(out_path, format_csv(result, safe_csv))?
+                }
+                return 0
+            }
+            std.sys.Stdio.eprintln("recipe does not match this data")
+            return 1
+        }
+        if (command == "leak" || command == "drift") && !option.is_empty() {
+            if in_pipeline && !is_safe_rel_path(option) {
+                std.sys.Stdio.eprintln("refusing unsafe pipeline path: '${clean_term(option)}'")
+                return 2
+            }
+            if !std.sys.Fs.exists(option)? {
+                std.sys.Stdio.eprintln("file not found: '${clean_term(option)}'")
+                return 2
+            }
+            let other = read_with(read_text_safe(option, MAX_DATA_BYTES)?, keep_na)
+            let found = if command == "leak" { leak(f, other, given.get_cloned(3) ?? "") } else { drift(f, other) }
+            for message in found { std.sys.Stdio.write_out("$message\n")? }
+            std.sys.Stdio.write_out("${found.len()} warning(s)\n")?
+            return if found.is_empty() { 0 } else { 1 }
+        }
+        let rest: Vec<str> = []
+        for k in 2..given.len() { rest.push(given.get_cloned(k) ?? "") }
+        let target = ""
+        if rest.len() >= 2 && rest[rest.len() - 2] == "--out" {
+            target = rest[rest.len() - 1].clone()
+            rest.truncate(rest.len() - 2)
+        }
+        if transform(f, command, rest, keep_na, month_first, in_pipeline)? is .Some(result) {
+            if result.names.is_empty() { return 2 }
+            if target.is_empty() {
+                std.sys.Stdio.write_out(format_csv(result, safe_csv))?
+            } else {
+                if !check_out_path(target, in_pipeline) { return 2 }
+                write_text_safe(target, format_csv(result, safe_csv))?
+            }
+            return 0
+        }
+    }
+    std.sys.Stdio.eprintln(HELP)
+    2
+}
+
+/// Runs each line of a pipeline file as a command and stops at the first failure.
+fn pipeline(path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists(path)? {
+        std.sys.Stdio.eprintln("file not found: '${clean_term(path)}'")
+        return 2
+    }
+    let number: u64 = 0
+    for line in read_text_safe(path, MAX_CONFIG_BYTES)?.lines() {
+        number += 1
+        let words: Vec<str> = []
+        for word in line.split(" ") {
+            if !word.is_empty() { words.push("$word") }
+        }
+        if words.is_empty() || words[0].starts_with("#") { continue }
+        std.sys.Stdio.write_out("> ${clean_term(line.trim().clone())}\n")?
+        let code = execute(words, true)?
+        if code != 0 {
+            std.sys.Stdio.eprintln("pipeline stopped at line $number")
+            return code
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let args = std.os.args()
+            let command = args.get_cloned(0) ?? ""
+            if command == "version" {
+                std.sys.Stdio.write_out("csvguard 1.6.0\n")?
+                0
+            } else if command == "run" {
+                if args.len() > 1 {
+                    pipeline(args[1])?
+                } else {
+                    std.sys.Stdio.eprintln("run needs a pipeline file")
+                    2
+                }
+            } else {
+                execute(args, false)?
+            }
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: file or I/O operation failed (check path, permissions, symlink policy, and size limit)")
+                2
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("error: input is not valid UTF-8")
+                2
+            },
+        }
+    }
+}
+
+test "pipeline path validation blocks traversal and absolute paths" {
+    assert is_safe_rel_path("train.csv")
+    assert is_safe_rel_path("out/clean.csv")
+    assert !is_safe_rel_path("../secret.csv")
+    assert !is_safe_rel_path("out/../../etc/passwd")
+    assert !is_safe_rel_path("/etc/passwd")
+    assert !is_safe_rel_path("C:\\Windows\\system32\\config")
+    assert !is_safe_rel_path("a\\..\\b")
+    assert !is_safe_rel_path("")
+}

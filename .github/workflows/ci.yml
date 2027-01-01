@@ -1,0 +1,31 @@
+name: ci
+on: [push, pull_request]
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.23"
+  BLOOD_SHA256_X64: "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install Blood (pinned & checksum-verified)
+        run: |
+          set -euo pipefail
+          ARCHIVE="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          curl -fsSLO "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${ARCHIVE}"
+          echo "${BLOOD_SHA256_X64}  ${ARCHIVE}" | sha256sum -c -
+          mkdir -p "$HOME/.blood"
+          tar -xzf "${ARCHIVE}" -C "$HOME/.blood" --strip-components=1
+          rm -f "${ARCHIVE}"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood check
+      - run: blood lint
+      - run: blood test --guard
+      - run: blood build --release -o csvguard-bin

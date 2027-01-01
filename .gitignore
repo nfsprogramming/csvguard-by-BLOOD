@@ -1,0 +1,35 @@
+# Blood compiler cache and build outputs
+.blood/
+/csvguard
+/csvguard-bin
+dist/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+
+# Secrets and local environment files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Release artifacts, logs, and temporary files
+*.log
+*.tmp
+*.bak
+*.bundle
+checksums.txt
+RELEASE_NOTES.md
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

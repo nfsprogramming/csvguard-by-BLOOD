@@ -1,0 +1,3 @@
+id unique
+marks required
+marks max 100
